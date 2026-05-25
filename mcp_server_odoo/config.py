@@ -161,8 +161,9 @@ def load_config(env_file: Optional[Path] = None) -> OdooConfig:
             env_loaded = True
 
         # If no .env file found and no ODOO_URL in environment, raise error
-        # (skip for multi-tenant mode where DATABASE_URL is the primary config)
-        if not env_loaded and not os.getenv("ODOO_URL") and not os.getenv("DATABASE_URL"):
+        # (skip for multi-tenant mode where DATABASE_URL is the primary config,
+        #  or multi-user bearer mode where MCP_USERS is the primary config)
+        if not env_loaded and not os.getenv("ODOO_URL") and not os.getenv("DATABASE_URL") and not os.getenv("MCP_USERS"):
             raise ValueError(
                 "No .env file found and ODOO_URL not set in environment.\n"
                 "Please create a .env file based on .env.example or set environment variables."
@@ -178,9 +179,11 @@ def load_config(env_file: Optional[Path] = None) -> OdooConfig:
         except ValueError:
             raise ValueError(f"{key} must be a valid integer") from None
 
-    # In multi-tenant mode (DATABASE_URL set), Odoo connection config is
-    # not needed at startup — connections are created per-user from the database.
-    is_multi_tenant = bool(os.getenv("DATABASE_URL", "").strip())
+    # In multi-tenant mode (DATABASE_URL set) or multi-user bearer mode (MCP_USERS set),
+    # Odoo connection config is not needed at startup — connections are created per-user.
+    is_multi_tenant = bool(
+        os.getenv("DATABASE_URL", "").strip() or os.getenv("MCP_USERS", "").strip()
+    )
 
     # Create configuration
     config = OdooConfig(

@@ -42,6 +42,7 @@ from .schemas import (
 
 if TYPE_CHECKING:
     from .registry import ConnectionRegistry
+    from .simple_registry import SimpleConnectionRegistry
     from .usage import UsageTracker
 
 logger = get_logger(__name__)
@@ -63,15 +64,18 @@ class OdooToolHandler:
         config: Optional[OdooConfig] = None,
         registry: Optional[ConnectionRegistry] = None,
         usage_tracker: Optional[UsageTracker] = None,
+        simple_registry: Optional[SimpleConnectionRegistry] = None,
     ):
         """Initialize tool handler.
 
-        Two modes:
-        - Multi-tenant (HTTP): pass registry, connection resolved per-request via auth context
+        Three modes:
+        - Multi-tenant (HTTP + OAuth): pass registry, connection resolved per-request via auth context
+        - Multi-user (HTTP + bearer tokens): pass simple_registry, connection resolved per-request via token
         - Single-tenant (stdio): pass connection + access_controller directly
         """
         self.app = app
         self.registry = registry
+        self.simple_registry = simple_registry
         self.connection = connection
         self.access_controller = access_controller
         self.config = config
@@ -112,7 +116,18 @@ class OdooToolHandler:
             _current_sub.set(sub)
             return cached.connection, cached.access_controller, sub
 
-        # Stdio mode: use direct connection (no rate limiting)
+        # Multi-user bearer token mode: resolve connection from simple registry
+        if self.simple_registry is not None:
+            from .exceptions import OdooConnectionError as _ConnError
+
+            try:
+                cached = self.simple_registry.get_current_connection()
+                _current_sub.set("bearer")
+                return cached.connection, cached.access_controller, "bearer"
+            except _ConnError:
+                pass  # No bearer token in context — fall through to OAuth/default connection
+
+        # Stdio / single-tenant / OAuth fallback mode: use direct connection (no rate limiting)
         if self.connection is not None and self.access_controller is not None:
             _current_sub.set("stdio")
             return self.connection, self.access_controller, "stdio"
@@ -1446,6 +1461,7 @@ def register_tools(
     config: Optional[OdooConfig] = None,
     registry: Optional[ConnectionRegistry] = None,
     usage_tracker: Optional[UsageTracker] = None,
+    simple_registry: Optional[SimpleConnectionRegistry] = None,
 ) -> OdooToolHandler:
     """Register all Odoo tools with the FastMCP app.
 
@@ -1456,6 +1472,7 @@ def register_tools(
         config: Odoo configuration instance
         registry: ConnectionRegistry for multi-tenant mode (HTTP)
         usage_tracker: UsageTracker for rate limiting and usage logging
+        simple_registry: SimpleConnectionRegistry for multi-user bearer token mode
 
     Returns:
         The tool handler instance
@@ -1467,6 +1484,7 @@ def register_tools(
         access_controller=access_controller,
         config=config,
         usage_tracker=usage_tracker,
+        simple_registry=simple_registry,
     )
     logger.info("Registered Odoo MCP tools")
     return handler

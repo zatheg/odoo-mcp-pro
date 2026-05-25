@@ -31,6 +31,7 @@ from .uri_schema import (
 
 if TYPE_CHECKING:
     from .registry import ConnectionRegistry
+    from .simple_registry import SimpleConnectionRegistry
 
 logger = get_logger(__name__)
 
@@ -45,15 +46,18 @@ class OdooResourceHandler:
         access_controller: Optional[AccessController] = None,
         config: Optional[OdooConfig] = None,
         registry: Optional[ConnectionRegistry] = None,
+        simple_registry: Optional[SimpleConnectionRegistry] = None,
     ):
         """Initialize resource handler.
 
-        Two modes:
-        - Multi-tenant (HTTP): pass registry, connection resolved per-request via auth context
+        Three modes:
+        - Multi-tenant (HTTP + OAuth): pass registry, connection resolved per-request via auth context
+        - Multi-user (HTTP + bearer tokens): pass simple_registry, connection resolved per-request via token
         - Single-tenant (stdio): pass connection + access_controller directly
         """
         self.app = app
         self.registry = registry
+        self.simple_registry = simple_registry
         self.connection = connection
         self.access_controller = access_controller
         self.config = config
@@ -84,7 +88,17 @@ class OdooResourceHandler:
             cached = await self.registry.get_connection(sub)
             return cached.connection, cached.access_controller
 
-        # Stdio mode: use direct connection
+        # Multi-user bearer token mode
+        if self.simple_registry is not None:
+            from .exceptions import OdooConnectionError as _ConnError
+
+            try:
+                cached = self.simple_registry.get_current_connection()
+                return cached.connection, cached.access_controller
+            except _ConnError:
+                pass  # Fall through to OAuth/default connection
+
+        # Stdio / single-tenant / OAuth fallback mode: use direct connection
         if self.connection is not None and self.access_controller is not None:
             return self.connection, self.access_controller
 
@@ -912,6 +926,7 @@ def register_resources(
     access_controller: Optional[AccessController] = None,
     config: Optional[OdooConfig] = None,
     registry: Optional[ConnectionRegistry] = None,
+    simple_registry: Optional[SimpleConnectionRegistry] = None,
 ) -> OdooResourceHandler:
     """Register all Odoo resources with the FastMCP app.
 
@@ -921,6 +936,7 @@ def register_resources(
         access_controller: Access control instance (stdio/single-tenant mode)
         config: Odoo configuration instance
         registry: ConnectionRegistry for multi-tenant mode (HTTP)
+        simple_registry: SimpleConnectionRegistry for multi-user bearer token mode
 
     Returns:
         The resource handler instance
@@ -928,6 +944,7 @@ def register_resources(
     handler = OdooResourceHandler(
         app,
         registry=registry,
+        simple_registry=simple_registry,
         connection=connection,
         access_controller=access_controller,
         config=config,

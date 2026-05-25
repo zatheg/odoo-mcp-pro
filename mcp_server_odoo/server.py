@@ -72,6 +72,7 @@ class OdooMCPServer:
         # Multi-tenant registry (HTTP mode with admin panel)
         self.db_manager: Optional[DatabaseManager] = None
         self.registry: Optional[ConnectionRegistry] = None
+        self.simple_registry = None  # SimpleConnectionRegistry for multi-user bearer mode
 
         # Configure OAuth if environment variables are set
         auth_settings, token_verifier = self._build_oauth_settings()
@@ -268,13 +269,41 @@ class OdooMCPServer:
         # confirms the token is valid for this project).
         expected_audience = os.getenv("OAUTH_EXPECTED_AUDIENCE", "").strip() or None
 
-        token_verifier = ZitadelTokenVerifier(
+        zitadel_verifier = ZitadelTokenVerifier(
             introspection_url=introspection_url,
             client_id=client_id,
             client_secret=client_secret,
             expected_audience=expected_audience,
             required_scopes=required_scopes,
         )
+
+        # When MCP_USERS is also configured, wrap the Zitadel verifier in a
+        # CombinedTokenVerifier that checks bearer tokens first.
+        mcp_users_raw = os.getenv("MCP_USERS", "").strip()
+        if mcp_users_raw:
+            import json as _json
+
+            from .oauth import CombinedTokenVerifier
+
+            try:
+                bearer_tokens = set(_json.loads(mcp_users_raw).keys())
+            except (ValueError, AttributeError):
+                bearer_tokens = set()
+
+            if bearer_tokens:
+                token_verifier = CombinedTokenVerifier(
+                    bearer_tokens=bearer_tokens,
+                    zitadel_verifier=zitadel_verifier,
+                    required_scopes=required_scopes,
+                )
+                logger.info(
+                    f"Combined token verifier enabled "
+                    f"({len(bearer_tokens)} bearer + Zitadel OAuth)"
+                )
+            else:
+                token_verifier = zitadel_verifier
+        else:
+            token_verifier = zitadel_verifier
 
         return auth_settings, token_verifier
 
@@ -370,6 +399,28 @@ class OdooMCPServer:
         )
         logger.info("Registered MCP tools (multi-tenant)")
 
+    def _register_resources_with_simple_registry(self):
+        """Register resource handlers with SimpleConnectionRegistry (multi-user bearer)."""
+        self.resource_handler = register_resources(
+            self.app,
+            config=self.config,
+            simple_registry=self.simple_registry,
+            connection=self.connection,
+            access_controller=self.access_controller,
+        )
+        logger.info("Registered MCP resources (multi-user)")
+
+    def _register_tools_with_simple_registry(self):
+        """Register tool handlers with SimpleConnectionRegistry (multi-user bearer)."""
+        self.tool_handler = register_tools(
+            self.app,
+            config=self.config,
+            simple_registry=self.simple_registry,
+            connection=self.connection,
+            access_controller=self.access_controller,
+        )
+        logger.info("Registered MCP tools (multi-user)")
+
     async def run_stdio(self):
         """Run the server using stdio transport.
 
@@ -449,6 +500,28 @@ class OdooMCPServer:
                     # Register tools/resources with registry (no single connection)
                     self._register_resources_with_registry()
                     self._register_tools_with_registry()
+                elif os.getenv("MCP_USERS", "").strip():
+                    # Multi-user bearer token mode: per-user connections from JSON config
+                    from .auth_middleware import load_user_map
+                    from .simple_registry import SimpleConnectionRegistry
+
+                    logger.info("Starting in multi-user bearer token mode (MCP_USERS configured)")
+                    user_map = load_user_map()
+                    self.simple_registry = SimpleConnectionRegistry()
+                    for token, creds in user_map.items():
+                        self.simple_registry.add_user(token, creds)
+
+                    # Also create a fallback connection from ODOO_URL env vars
+                    # (used by OAuth users from Claude Cowork)
+                    if self.config.url:
+                        try:
+                            self._ensure_connection()
+                            logger.info("OAuth fallback connection established")
+                        except Exception as e:
+                            logger.warning(f"No OAuth fallback connection: {e}")
+
+                    self._register_resources_with_simple_registry()
+                    self._register_tools_with_simple_registry()
                 else:
                     # Single-tenant mode: single connection from env vars
                     self._ensure_connection()
@@ -488,6 +561,11 @@ class OdooMCPServer:
                 asgi_app.routes.insert(0, Mount("/admin", app=admin_app, name="admin"))
                 logger.info("Admin panel mounted at /admin")
 
+            # Wrap with bearer token middleware if MCP_AUTH_TOKEN is set
+            from .auth_middleware import BearerTokenMiddleware
+
+            asgi_app = BearerTokenMiddleware(asgi_app)
+
             import uvicorn
 
             config = uvicorn.Config(
@@ -510,6 +588,9 @@ class OdooMCPServer:
         finally:
             # Cleanup
             self._cleanup_connection()
+            if self.simple_registry:
+                self.simple_registry.close_all()
+                self.simple_registry = None
             if self.registry:
                 self.registry.close_all()
                 self.registry = None

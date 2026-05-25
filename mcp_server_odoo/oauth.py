@@ -1,6 +1,6 @@
 """OAuth 2.1 token verification via Zitadel introspection.
 
-This module provides a TokenVerifier implementation that validates
+This module provides TokenVerifier implementations that validate
 Bearer tokens by calling Zitadel's RFC 7662 token introspection endpoint.
 
 Security model:
@@ -10,13 +10,19 @@ Security model:
   introspection using its own client_id:client_secret (confidential).
 - Audience validation ensures tokens are intended for this resource server.
 
+CombinedTokenVerifier additionally supports MCP_USERS bearer tokens:
+it checks a static token map first (returning a synthetic AccessToken)
+before falling through to Zitadel introspection. This allows both
+custom bearer tokens and OAuth tokens to coexist under the MCP SDK's
+single auth middleware.
+
 Used when the MCP server runs in HTTP transport mode with OAuth enabled.
 Not used for stdio transport (local Claude Desktop).
 """
 
 import base64
 import logging
-from typing import List, Optional
+from typing import Dict, List, Optional, Set
 
 import httpx
 from mcp.server.auth.provider import AccessToken, TokenVerifier
@@ -134,3 +140,39 @@ class ZitadelTokenVerifier(TokenVerifier):
         except Exception as e:
             logger.error(f"Token introspection failed: {e}")
             return None
+
+
+class CombinedTokenVerifier(TokenVerifier):
+    """Token verifier that handles both MCP_USERS bearer tokens and OAuth tokens.
+
+    Checks the static MCP_USERS token map first. If the token matches,
+    returns a synthetic AccessToken immediately (no network call).
+    Otherwise falls through to Zitadel introspection.
+
+    For MCP_USERS tokens, client_id is set to the bearer token itself
+    so that SimpleConnectionRegistry can look up the correct connection
+    via the current_user_token context var (set by BearerTokenMiddleware).
+    """
+
+    def __init__(
+        self,
+        bearer_tokens: Set[str],
+        zitadel_verifier: ZitadelTokenVerifier,
+        required_scopes: Optional[List[str]] = None,
+    ):
+        self._bearer_tokens = bearer_tokens
+        self._zitadel_verifier = zitadel_verifier
+        self._synthetic_scopes = required_scopes or ["openid"]
+
+    async def verify_token(self, token: str) -> Optional[AccessToken]:
+        """Verify a token: check MCP_USERS first, then Zitadel."""
+        if token in self._bearer_tokens:
+            logger.debug("Token matched MCP_USERS — returning synthetic AccessToken")
+            return AccessToken(
+                token=token,
+                client_id=f"bearer:{token}",
+                scopes=self._synthetic_scopes,
+                expires_at=None,
+            )
+
+        return await self._zitadel_verifier.verify_token(token)
