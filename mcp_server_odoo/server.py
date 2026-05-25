@@ -110,9 +110,12 @@ class OdooMCPServer:
         """Register OAuth metadata endpoints.
 
         Registers:
-        - /.well-known/oauth-protected-resource (RFC 9728 PRM)
         - /.well-known/oauth-authorization-server (RFC 8414 OASM)
         - /register (RFC 7591 DCR — returns pre-configured client_id)
+
+        The PRM (RFC 9728) is injected into asgi_app.routes in run_http()
+        because it must override the SDK's auto-generated PRM at the
+        path-suffixed URL, which custom_route cannot do.
 
         Claude.ai (web) constructs auth URLs relative to the MCP server root,
         so we serve our own OASM that points to Zitadel's actual endpoints.
@@ -132,25 +135,6 @@ class OdooMCPServer:
         parsed = urlparse(resource_server_url)
         server_root = f"{parsed.scheme}://{parsed.netloc}"
         oidc_client_id = os.getenv("MCP_OIDC_CLIENT_ID", "").strip()
-
-        @self.app.custom_route(
-            "/.well-known/oauth-protected-resource",
-            methods=["GET"],
-        )
-        async def protected_resource_metadata(request: Request) -> JSONResponse:
-            return JSONResponse(
-                {
-                    "resource": resource_server_url,
-                    "authorization_servers": [server_root],
-                    "scopes_supported": [
-                        "openid",
-                        "profile",
-                        "email",
-                        "offline_access",
-                    ],
-                    "bearer_methods_supported": ["header"],
-                }
-            )
 
         @self.app.custom_route(
             "/.well-known/oauth-authorization-server",
@@ -542,6 +526,49 @@ class OdooMCPServer:
 
             # Build ASGI app: MCP + optional admin panel
             asgi_app = self.app.streamable_http_app()
+
+            # Override the SDK's auto-generated PRM to advertise offline_access
+            # in scopes_supported. Without offline_access, Claude Code requests
+            # only `openid`, Zitadel issues no refresh token, and the user must
+            # re-run the full OAuth flow every time the access token expires
+            # (~24h with Zitadel defaults). Inserted at index 0 because the SDK
+            # registers its PRM before custom_routes, and routes are matched in
+            # order — same trick used below for the admin panel.
+            if self.app.settings.auth and self.app.settings.auth.resource_server_url:
+                from urllib.parse import urlparse as _urlparse
+
+                from starlette.responses import JSONResponse as _JSONResponse
+                from starlette.routing import Route as _Route
+
+                _resource_url = str(self.app.settings.auth.resource_server_url)
+                _parsed = _urlparse(_resource_url)
+                _resource_path = _parsed.path if _parsed.path != "/" else ""
+                _prm_path = f"/.well-known/oauth-protected-resource{_resource_path}"
+                _server_root = f"{_parsed.scheme}://{_parsed.netloc}"
+
+                async def _prm_with_offline_access(request):
+                    return _JSONResponse(
+                        {
+                            "resource": _resource_url,
+                            "authorization_servers": [_server_root],
+                            "scopes_supported": [
+                                "openid",
+                                "profile",
+                                "email",
+                                "offline_access",
+                            ],
+                            "bearer_methods_supported": ["header"],
+                        }
+                    )
+
+                asgi_app.routes.insert(
+                    0,
+                    _Route(_prm_path, endpoint=_prm_with_offline_access, methods=["GET"]),
+                )
+                logger.info(
+                    f"PRM override registered at {_prm_path} "
+                    "(advertises offline_access so Claude Code requests refresh tokens)"
+                )
 
             if database_url:
                 # Multi-tenant: mount admin panel alongside MCP
