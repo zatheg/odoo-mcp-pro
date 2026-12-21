@@ -24,6 +24,7 @@ from .error_handling import (
     error_handler,
 )
 from .exceptions import OdooConnectionError
+from .get_stream_guard import reject_get_stream
 from .logging_config import get_logger, logging_config, perf_logger
 from .odoo_connection import OdooConnection
 from .odoo_json2_connection import OdooJSON2Connection
@@ -77,13 +78,20 @@ class OdooMCPServer:
         # Configure OAuth if environment variables are set
         auth_settings, token_verifier = self._build_oauth_settings()
 
-        # Create FastMCP instance with server metadata
+        # Create FastMCP instance with server metadata.
+        # stateless_http=True: each HTTP request stands alone, so any instance
+        # can serve any client and a restart or a scale-out loses nothing (the
+        # server keeps no session, and needs none: it sends no notifications).
         self.app = FastMCP(
             name="odoo-mcp-server",
             instructions="MCP server for accessing and managing Odoo ERP data through the Model Context Protocol",
             auth=auth_settings,
             token_verifier=token_verifier,
+            stateless_http=True,
         )
+        # FastMCP wraps the MCP route in RequireAuthMiddleware when it has a
+        # token verifier; the GET guard must then go inside that wrapper.
+        self._requires_auth = token_verifier is not None
 
         if auth_settings:
             logger.info(f"OAuth enabled (issuer: {auth_settings.issuer_url})")
@@ -526,6 +534,14 @@ class OdooMCPServer:
 
             # Build ASGI app: MCP + optional admin panel
             asgi_app = self.app.streamable_http_app()
+
+            # Answer GET on the MCP endpoint with 405 instead of an SSE stream
+            # that would stay open with nothing to send (see get_stream_guard).
+            reject_get_stream(
+                asgi_app,
+                self.app.settings.streamable_http_path,
+                requires_auth=self._requires_auth,
+            )
 
             # Override the SDK's auto-generated PRM to advertise offline_access
             # in scopes_supported. Without offline_access, Claude Code requests
